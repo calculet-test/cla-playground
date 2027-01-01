@@ -1,0 +1,26 @@
+name: Public contribution checks
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+permissions:
+  contents: read
+jobs:
+  declaration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Validate declaration structure only
+        run: |
+          node --input-type=module <<'JS'
+          import {readFileSync} from 'node:fs';
+          const body=JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH,'utf8')).pull_request.body||'';
+          const rows=body.split(/\r?\n/).map(x=>x.trim());
+          for(const [key,values] of [['CLA',['individual','corporate','staff','private','docs']],['Source',['own','disclosed']]]){
+            const lines=rows.filter(s=>new RegExp('^'+key+'\\s*:','i').test(s));
+            if(lines.length!==1||!values.includes(lines[0].split(':').slice(1).join(':').trim().toLowerCase())){
+              console.log('::error::Set '+key+' on one line in the PR description. Choose one of '+values.join(', ')+'. See CONTRIBUTING-CLA.md.');process.exitCode=1;
+            }
+          }
+          JS
+      - name: Separate authorization check
+        run: echo 'This job only checks formatting. Wait for the designated GitHub App status.'

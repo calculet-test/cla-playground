@@ -1,0 +1,135 @@
+name: CLA event relay
+run-name: CLA relay ${{ github.event_name }} ${{ github.event.action }} PR ${{ github.event.number || github.event.issue.number }} comment ${{ github.event.comment.id || 0 }}
+# Base-branch code only. Never add checkout, builds, caches, artifacts, or PR data to run:.
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited, ready_for_review, converted_to_draft, closed]
+  issue_comment:
+    types: [created, edited, deleted]
+permissions: {}
+jobs:
+  notify:
+    name: Request CLA check (dispatch only)
+    if: >-
+      vars.CLA_RELAY_AUTH == 'oidc' &&
+      github.event.repository.fork == false &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name == 'pull_request_target' ||
+       (github.event.issue.pull_request &&
+        ((github.event.action != 'created' && (github.event.comment.user.id == github.event.issue.user.id || github.event.comment.user.type == 'Bot' || !github.event.comment.user.id)) ||
+         (github.event.comment.user.type == 'User' &&
+          github.event.comment.user.id == github.event.issue.user.id &&
+          (github.event.comment.body == '/cla recheck' ||
+           startsWith(github.event.comment.body, 'I accept CLA ') ||
+           startsWith(github.event.comment.body, '我同意《个人贡献者许可协议》') ||
+           startsWith(github.event.comment.body, 'Test only. No agreement is signed.') ||
+           startsWith(github.event.comment.body, '仅测试，不签署任何协议'))))))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    environment:
+      name: cla-relay
+      deployment: false
+    permissions:
+      id-token: write
+    steps:
+      - name: Request a fresh authorization check
+        shell: bash
+        env:
+          BINDING: ${{ vars.CLA_RELAY_BINDING }}
+          AUTH_MODE: ${{ vars.CLA_RELAY_AUTH }}
+          CONTROL: ${{ vars.CLA_CONTROL_REPO }}
+          CLIENT: ${{ vars.CLA_RELAY_CLIENT_ID }}
+        run: |
+          node --input-type=module <<'JS'
+          import {readFileSync} from 'node:fs';
+          const env=process.env;
+          const ok=(x,label)=>{if(!x)throw new Error(label)};
+          const id=n=>Number.isSafeInteger(n)&&n>0;
+          const root='https://api.github.com';
+          const mask=t=>{ok(typeof t==='string'&&/^[a-zA-Z0-9_.~+/=-]+$/.test(t),'TOKEN');
+            console.log('::add-mask::'+t);return t};
+          let stage='event';
+          async function request(url,token,method='GET',data){
+            const r=await fetch(url,{method,redirect:'error',signal:AbortSignal.timeout(15000),
+              headers:{Authorization:'Bearer '+token,'User-Agent':'Calculet-CLA-Relay',
+                'X-GitHub-Api-Version':stage==='dispatch'?'2026-03-10':'2022-11-28',Accept:'application/vnd.github+json','Content-Type':'application/json'},
+              body:data?JSON.stringify(data):undefined});
+            ok(r.ok,'HTTP_'+r.status);
+            return r.status===204?null:r.json();
+          }
+          async function authenticate(){
+            stage='authentication';
+            ok(env.AUTH_MODE==='oidc','RELAY_AUTH');
+            {
+              const u=new URL(env.ACTIONS_ID_TOKEN_REQUEST_URL);
+              ok(u.protocol==='https:'&&!u.username&&!u.password&&env.ACTIONS_ID_TOKEN_REQUEST_TOKEN,'OIDC_CONFIG');
+              u.searchParams.set('audience','https://github.com/login/oauth');
+              return mask((await request(u,env.ACTIONS_ID_TOKEN_REQUEST_TOKEN)).value);
+            }
+          }
+          async function relay(){
+            const x=JSON.parse(readFileSync(env.GITHUB_EVENT_PATH,'utf8')), repo=x.repository;
+            ok(env.GITHUB_SERVER_URL==='https://github.com'&&repo.owner.type==='Organization'&&
+              repo.full_name===env.GITHUB_REPOSITORY&&repo.fork===false&&repo.private===false&&
+              id(repo.id)&&id(repo.owner.id)&&String(repo.id)===env.GITHUB_REPOSITORY_ID&&
+              env.GITHUB_REF==='refs/heads/'+repo.default_branch,'CONTEXT');
+            let pr,signal,comment=0;
+            if(env.GITHUB_EVENT_NAME==='pull_request_target'){
+              const p=x.pull_request;
+              ok(['opened','reopened','synchronize','edited','ready_for_review','converted_to_draft','closed'].includes(x.action)&&
+                p.base.repo.id===repo.id&&x.number===p.number,'PR');
+              pr=p.number;signal='pr';
+            }else if(env.GITHUB_EVENT_NAME==='issue_comment'){
+              if(!x.issue?.pull_request)return;
+              pr=x.issue.number;
+              const m=x.comment;
+              ok(id(m.id),'COMMENT');comment=m.id;
+              if(x.action==='created'){
+                if(m.user?.type!=='User'||m.user.id!==x.issue.user?.id)return;
+                if(m.body==='/cla recheck'){signal='pr';comment=0}
+                else if(
+                   !/^(?:I accept CLA |我同意《个人贡献者许可协议》|Test only\. No agreement is signed\.|仅测试，不签署任何协议)/u.test(m.body||''))return;
+                else signal='reply';
+              }else{
+                if(m.user?.id&&m.user.type!=='Bot'&&m.user.id!==x.issue.user?.id)return;
+                ok(['edited','deleted'].includes(x.action),'ACTION');signal='change';
+              }
+            }else throw Error('EVENT');
+            ok(/^[1-9][0-9]*$/.test(env.GITHUB_RUN_ID)&&id(Number(env.GITHUB_RUN_ID)),'RELAY_RUN');
+            ok(id(pr)&&/^[\w.-]{1,100}$/.test(env.CONTROL||'')&&!['.','..'].includes(env.CONTROL)&&
+              /^[A-Za-z0-9_.-]{4,100}$/.test(env.CLIENT||'')&&/^[\w-]+$/.test(repo.owner.login),'CONFIG');
+            const binding=(env.BINDING||'').split(':').map(Number);
+            ok(binding.length===4&&binding.every(id)&&binding.join(':')===env.BINDING&&binding[0]===repo.owner.id,'RELAY_BINDING');
+            const [,controlId,appId,installation]=binding;
+            const path='/repos/'+repo.owner.login+'/'+env.CONTROL;
+            const query='?client_id='+encodeURIComponent(env.CLIENT);
+            const jwt=await authenticate();
+            stage='installation';
+            const ins=await request(root+path+'/installation'+query,jwt);
+            ok(ins.target_type==='Organization'&&ins.target_id===repo.owner.id&&ins.account?.type==='Organization'&&ins.account.login===repo.owner.login&&ins.id===installation&&ins.app_id===appId&&!ins.events?.length&&ins.account?.id===repo.owner.id&&ins.repository_selection==='selected','INSTALLATION');
+            ok(!ins.suspended_at&&ins.permissions?.actions==='write'&&
+              Object.entries(ins.permissions).every(([n,v])=>v==='none'||n==='actions'||(n==='metadata'&&v==='read')),'INSTALLATION_SCOPE');
+            stage='scoped-token';
+            const session=await request(root+'/app/installations/'+ins.id+'/access_tokens'+query,jwt,'POST',
+              {repository_ids:[controlId],permissions:{actions:'write'}});
+            const tok=mask(session.token);
+            try{
+              ok(Date.parse(session.expires_at)>Date.now()+30000,'EXPIRY');
+              ok(session.repositories===undefined||(Array.isArray(session.repositories)&&session.repositories.length===1&&
+                session.repositories[0].id===controlId&&session.repositories[0].full_name===repo.owner.login+'/'+env.CONTROL),'SCOPE_REPO');
+              ok((session.permissions?.metadata??'read')==='read'&&session.permissions?.actions==='write'&&Object.keys(session.permissions).every(k=>['actions','metadata'].includes(k)),'SCOPE');
+              stage='dispatch';
+              const ack=await request(root+path+'/actions/workflows/cla-controller.yml/dispatches',tok,'POST',
+                {ref:'main',inputs:{operation:'event',project_id:String(repo.id),pr_number:String(pr),signal,comment_id:String(comment),relay_run:env.GITHUB_RUN_ID}});
+              ok(Number.isSafeInteger(ack?.workflow_run_id)&&ack.workflow_run_id>0,'NO_DISPATCH_ID');
+              console.log('CLA review requested. Wait for the separate App status. If delayed, the PR author may comment /cla recheck once.');
+            }finally{
+              try{await request(root+'/installation/token',tok,'DELETE')}
+              catch{console.log('::warning::Short-lived relay token could not be revoked early.')}
+            }
+          }
+          try{await relay()}catch(err){
+            const code=/^(?:HTTP_\d+|[A-Z_]{1,25})$/.test(err.message)?err.message:'FAILED';
+            console.error('::error::CLA relay '+stage+' '+code+'. Check the private runbook.');process.exitCode=1;
+          }
+          JS
